@@ -52,13 +52,16 @@ if _PROJECT_ROOT not in sys.path:
 from training.fold_train import (
     aggregate_cv_results,
     build_config,
+    format_test_metrics,
     load_aligned_patient_ids,
+    load_classification_samples,
     load_cv_splits,
     prepare_cv_splits,
     save_fold_splits,
     set_seed,
     train_one_fold,
 )
+from training.splits import prepare_grouped_cv_splits
 from training.verbosity import log, parse_verbosity
 
 
@@ -176,7 +179,7 @@ def run_fold_pool(
                     log(
                         verbosity,
                         f"Fold {result['fold']} finished on GPU {gpu_id} "
-                        f"(test C-index={result['test_c_index']:.4f})",
+                        f"({format_test_metrics(result)})",
                         min_level=0,
                     )
                 except Exception as exc:
@@ -209,6 +212,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate")
     parser.add_argument("--n-folds", type=int, default=5, help="Number of CV folds")
     parser.add_argument("--patience", type=int, default=20, help="Early-stopping patience")
+    parser.add_argument(
+        "--task",
+        type=str,
+        default="survival",
+        choices=["survival", "classification"],
+        help="survival (Cox, default) or classification (BCE tumor vs normal)",
+    )
+    parser.add_argument(
+        "--pos-weight",
+        type=float,
+        default=None,
+        help="BCE positive-class weight. Default: n_neg/n_pos on each train fold",
+    )
+    parser.add_argument(
+        "--accumulation-steps",
+        type=int,
+        default=4,
+        help="Gradient accumulation steps (default 4)",
+    )
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="Enable CUDA automatic mixed precision",
+    )
     parser.add_argument(
         "--num-gpus",
         type=int,
@@ -256,6 +283,7 @@ def main() -> None:
     log(verbosity, "  MOGHET Multi-GPU Training", min_level=0)
     log(verbosity, "=" * 70, min_level=0)
     log(verbosity, f"Dataset: {args.dataset}", min_level=0)
+    log(verbosity, f"Task: {args.task}", min_level=0)
     log(verbosity, f"Folds: {2 if args.smoke_test else args.n_folds}", min_level=0)
     log(verbosity, f"Max concurrent GPUs: {args.num_gpus}", min_level=0)
     log(verbosity, f"Visible CUDA devices: {_available_cuda_count()}", min_level=0)
@@ -276,11 +304,21 @@ def main() -> None:
         patience=args.patience,
         smoke_test=args.smoke_test,
         output_suffix=args.output_suffix,
+        task=args.task,
+        accumulation_steps=args.accumulation_steps,
+        use_amp=args.amp,
+        pos_weight=args.pos_weight,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
 
-    all_patient_ids, _, _ = load_aligned_patient_ids(config)
-    log(verbosity, f"Valid patients: {len(all_patient_ids)}", min_level=0)
+    all_patient_ids = None
+    if config["task"] == "classification":
+        labels_df = load_classification_samples(config)
+        log(verbosity, f"Valid samples: {len(labels_df)}", min_level=0)
+    else:
+        labels_df = None
+        all_patient_ids, _, _ = load_aligned_patient_ids(config)
+        log(verbosity, f"Valid patients: {len(all_patient_ids)}", min_level=0)
 
     schedule_path = osp.join(config["output_dir"], "cv_splits.json")
     fold_splits = None
@@ -300,7 +338,16 @@ def main() -> None:
             )
 
     if fold_splits is None:
-        _, fold_splits = prepare_cv_splits(all_patient_ids, config)
+        if config["task"] == "classification":
+            _, fold_splits = prepare_grouped_cv_splits(
+                labels_df["sample_id"].tolist(),
+                labels_df["patient_id"].tolist(),
+                n_splits=config["n_splits"],
+                test_size=config["test_size"],
+                random_state=config["random_state"],
+            )
+        else:
+            _, fold_splits = prepare_cv_splits(all_patient_ids, config)
         save_fold_splits(config["output_dir"], fold_splits)
         with open(schedule_path, "w") as f:
             json.dump(fold_splits, f, indent=2)
@@ -333,22 +380,39 @@ def main() -> None:
     log(verbosity, "  Multi-GPU CV finished", min_level=0)
     log(verbosity, "=" * 70, min_level=0)
     log(verbosity, f"Wall time: {elapsed / 60.0:.1f} min", min_level=0)
-    log(
-        verbosity,
-        f"Mean test C-index: {cv['mean_test_c_index']:.4f} ± {cv['std_test_c_index']:.4f}",
-        min_level=0,
-    )
-    log(
-        verbosity,
-        f"Mean test AUC:     {cv['mean_test_auc']:.4f} ± {cv['std_test_auc']:.4f}",
-        min_level=0,
-    )
+    if config["task"] == "classification":
+        log(
+            verbosity,
+            f"Mean test AUROC: {cv['mean_test_auroc']:.4f} ± {cv['std_test_auroc']:.4f}",
+            min_level=0,
+        )
+        log(
+            verbosity,
+            f"Mean test AUPRC: {cv['mean_test_auprc']:.4f} ± {cv['std_test_auprc']:.4f}",
+            min_level=0,
+        )
+        log(
+            verbosity,
+            "Mean test balanced accuracy: "
+            f"{cv['mean_test_balanced_accuracy']:.4f} ± {cv['std_test_balanced_accuracy']:.4f}",
+            min_level=0,
+        )
+    else:
+        log(
+            verbosity,
+            f"Mean test C-index: {cv['mean_test_c_index']:.4f} ± {cv['std_test_c_index']:.4f}",
+            min_level=0,
+        )
+        log(
+            verbosity,
+            f"Mean test AUC:     {cv['mean_test_auc']:.4f} ± {cv['std_test_auc']:.4f}",
+            min_level=0,
+        )
     log(verbosity, f"Results: {config['output_dir']}", min_level=0)
     for r in results:
         log(
             verbosity,
-            f"  Fold {r['fold']}: C-index={r['test_c_index']:.4f} "
-            f"AUC={r['test_auc']:.4f} device={r.get('device', '?')}",
+            f"  Fold {r['fold']}: {format_test_metrics(r)} device={r.get('device', '?')}",
             min_level=0,
         )
 

@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 def cox_loss(risk_scores, time, events):
     """
@@ -97,3 +98,70 @@ def cox_loss(risk_scores, time, events):
         loss = torch.tensor(1.0, device=risk_scores.device, requires_grad=True)
     
     return loss
+
+
+def bce_pos_weight_from_labels(labels) -> float:
+    """Balanced positive-class weight ``n_negative / n_positive``.
+
+    This is the ``pos_weight`` of BCE-with-logits, matching the ratio of
+    balanced class weights. A fold that is missing either class returns 1.0.
+
+    Parameters
+    ----------
+    labels : iterable
+        Binary labels. Values >= 0.5 count as the positive (tumor) class.
+
+    Returns
+    -------
+    float
+        Positive-class weight.
+    """
+    positives = 0
+    negatives = 0
+    for value in labels:
+        if float(value) >= 0.5:
+            positives += 1
+        else:
+            negatives += 1
+    if positives == 0 or negatives == 0:
+        return 1.0
+    return float(negatives) / float(positives)
+
+
+def bce_logits_loss(logits, labels, pos_weight=None):
+    """Binary cross-entropy with logits.
+
+    Parameters
+    ----------
+    logits : Tensor
+        Raw scores of shape ``[batch, 1]`` or ``[batch]``.
+    labels : Tensor
+        Binary targets of shape ``[batch]`` or ``[batch, 1]``.
+    pos_weight : float or Tensor, optional
+        Weight of the positive class. ``None`` uses weight 1.
+
+    Returns
+    -------
+    Tensor
+        Scalar loss.
+    """
+    logits = logits.view(-1)
+    labels = labels.view(-1).to(dtype=logits.dtype)
+    weight = _as_pos_weight(pos_weight, logits)
+    return F.binary_cross_entropy_with_logits(logits, labels, pos_weight=weight)
+
+
+def _as_pos_weight(pos_weight, logits):
+    if pos_weight is None:
+        return None
+    if torch.is_tensor(pos_weight):
+        weight = pos_weight.detach().to(device=logits.device, dtype=logits.dtype).reshape(-1)
+    else:
+        weight = torch.tensor([float(pos_weight)], device=logits.device, dtype=logits.dtype)
+    if weight.numel() != 1:
+        raise ValueError("pos_weight must be a single positive-class weight")
+    if not torch.isfinite(weight).all():
+        raise ValueError("pos_weight must be finite")
+    if float(weight.item()) <= 0:
+        raise ValueError("pos_weight must be positive")
+    return weight

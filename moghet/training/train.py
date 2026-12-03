@@ -30,12 +30,14 @@ from training.fold_train import (
     aggregate_cv_results,
     build_config,
     load_aligned_patient_ids,
+    load_classification_samples,
     load_cv_splits,
     prepare_cv_splits,
     save_fold_splits,
     set_seed,
     train_one_fold,
 )
+from training.splits import prepare_grouped_cv_splits
 from training.verbosity import log, parse_verbosity
 
 
@@ -57,6 +59,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate")
     parser.add_argument("--n-folds", type=int, default=5, help="Number of cross-validation folds")
     parser.add_argument("--patience", type=int, default=20, help="Early stopping patience")
+    parser.add_argument(
+        "--task",
+        type=str,
+        default="survival",
+        choices=["survival", "classification"],
+        help="survival (Cox, default) or classification (BCE tumor vs normal)",
+    )
+    parser.add_argument(
+        "--pos-weight",
+        type=float,
+        default=None,
+        help="BCE positive-class weight. Default: n_neg/n_pos on each train fold",
+    )
+    parser.add_argument(
+        "--accumulation-steps",
+        type=int,
+        default=4,
+        help="Gradient accumulation steps (default 4)",
+    )
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="Enable CUDA automatic mixed precision",
+    )
     parser.add_argument("--smoke-test", action="store_true", help="Quick test mode")
     parser.add_argument(
         "--device",
@@ -104,6 +130,7 @@ def main() -> None:
     log(verbosity, f"  MOGHET Training Script - {args.dataset}", min_level=0)
     log(verbosity, "=" * 70, min_level=0)
     log(verbosity, f"Device: {device}", min_level=0)
+    log(verbosity, f"Task: {args.task}", min_level=0)
     log(verbosity, f"Seed: {args.seed}", min_level=0)
     log(verbosity, f"Folds: {2 if args.smoke_test else args.n_folds}", min_level=0)
     log(verbosity, f"Verbosity: {args.verbosity} ({verbosity})", min_level=0)
@@ -123,12 +150,22 @@ def main() -> None:
         patience=args.patience,
         smoke_test=args.smoke_test,
         output_suffix=args.output_suffix,
+        task=args.task,
+        accumulation_steps=args.accumulation_steps,
+        use_amp=args.amp,
+        pos_weight=args.pos_weight,
     )
     os.makedirs(config["output_dir"], exist_ok=True)
     log(verbosity, f"Output directory: {config['output_dir']}", min_level=0)
 
-    all_patient_ids, _, _ = load_aligned_patient_ids(config)
-    log(verbosity, f"Valid patients: {len(all_patient_ids)}", min_level=0)
+    all_patient_ids = None
+    if config["task"] == "classification":
+        labels_df = load_classification_samples(config)
+        log(verbosity, f"Valid samples: {len(labels_df)}", min_level=0)
+    else:
+        labels_df = None
+        all_patient_ids, _, _ = load_aligned_patient_ids(config)
+        log(verbosity, f"Valid patients: {len(all_patient_ids)}", min_level=0)
 
     schedule_path = osp.join(config["output_dir"], "cv_splits.json")
     fold_splits = None
@@ -144,7 +181,16 @@ def main() -> None:
             )
 
     if fold_splits is None:
-        _, fold_splits = prepare_cv_splits(all_patient_ids, config)
+        if config["task"] == "classification":
+            _, fold_splits = prepare_grouped_cv_splits(
+                labels_df["sample_id"].tolist(),
+                labels_df["patient_id"].tolist(),
+                n_splits=config["n_splits"],
+                test_size=config["test_size"],
+                random_state=config["random_state"],
+            )
+        else:
+            _, fold_splits = prepare_cv_splits(all_patient_ids, config)
         save_fold_splits(config["output_dir"], fold_splits)
         with open(schedule_path, "w") as f:
             json.dump(fold_splits, f, indent=2)
@@ -175,16 +221,34 @@ def main() -> None:
     log(verbosity, "=" * 70, min_level=0)
     log(verbosity, "  Cross-validation Completed", min_level=0)
     log(verbosity, "=" * 70, min_level=0)
-    log(
-        verbosity,
-        f"Average Test C-Index: {cv['mean_test_c_index']:.4f} ± {cv['std_test_c_index']:.4f}",
-        min_level=0,
-    )
-    log(
-        verbosity,
-        f"Average Test AUC: {cv['mean_test_auc']:.4f} ± {cv['std_test_auc']:.4f}",
-        min_level=0,
-    )
+    if config["task"] == "classification":
+        log(
+            verbosity,
+            f"Average Test AUROC: {cv['mean_test_auroc']:.4f} ± {cv['std_test_auroc']:.4f}",
+            min_level=0,
+        )
+        log(
+            verbosity,
+            f"Average Test AUPRC: {cv['mean_test_auprc']:.4f} ± {cv['std_test_auprc']:.4f}",
+            min_level=0,
+        )
+        log(
+            verbosity,
+            "Average Test balanced accuracy: "
+            f"{cv['mean_test_balanced_accuracy']:.4f} ± {cv['std_test_balanced_accuracy']:.4f}",
+            min_level=0,
+        )
+    else:
+        log(
+            verbosity,
+            f"Average Test C-Index: {cv['mean_test_c_index']:.4f} ± {cv['std_test_c_index']:.4f}",
+            min_level=0,
+        )
+        log(
+            verbosity,
+            f"Average Test AUC: {cv['mean_test_auc']:.4f} ± {cv['std_test_auc']:.4f}",
+            min_level=0,
+        )
     log(verbosity, f"Results saved at: {config['output_dir']}", min_level=0)
 
 

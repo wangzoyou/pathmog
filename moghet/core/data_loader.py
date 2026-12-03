@@ -63,15 +63,95 @@ class HierarchicalDataset(Dataset):
         
         return data_package
 
+
+class ClassificationDataset(Dataset):
+    """Sample-level tumor vs adjacent-normal dataset.
+
+    Graphs live at ``<data_path>/<sample_id>.pt``. The package key
+    ``patient_id`` is the sample id (the graph key). ``donor_id`` is the
+    12-character patient id and is used only to keep a donor's tumor and
+    normal on the same side of a split. Clinical features are a ``[1, 1]``
+    zero placeholder so stage and other tumor-only fields cannot leak the
+    label. ``OS`` and ``OS.time`` are not read.
+    """
+
+    def __init__(self, data_path, sample_ids, labels_by_sample, donor_by_sample):
+        super().__init__()
+        self.data_path = data_path
+        self.sample_ids = [str(sample_id) for sample_id in sample_ids]
+        self.labels_by_sample = {str(key): float(value) for key, value in labels_by_sample.items()}
+        self.donor_by_sample = {str(key): str(value) for key, value in donor_by_sample.items()}
+        print(f"Initialized classification dataset with {len(self.sample_ids)} samples.")
+
+    def __len__(self):
+        return len(self.sample_ids)
+
+    def __getitem__(self, idx):
+        sample_id = self.sample_ids[idx]
+        if sample_id not in self.labels_by_sample:
+            raise KeyError(f"No classification label for sample {sample_id}")
+        if sample_id not in self.donor_by_sample:
+            raise KeyError(f"No donor id for sample {sample_id}")
+
+        patient_file = osp.join(self.data_path, f"{sample_id}.pt")
+        data_package = torch.load(patient_file, weights_only=False)
+        data_package["patient_id"] = sample_id
+        data_package["donor_id"] = self.donor_by_sample[sample_id]
+        data_package["clinical_features"] = torch.zeros(1, 1, dtype=torch.float)
+        data_package["label"] = torch.tensor(self.labels_by_sample[sample_id], dtype=torch.float)
+        data_package.pop("time", None)
+        data_package.pop("event", None)
+        return data_package
+
+
+def _label_tensor(value):
+    if torch.is_tensor(value):
+        return value.detach().to(dtype=torch.float).reshape(-1)[0]
+    return torch.tensor(float(value), dtype=torch.float)
+
+
+def _collate_classification_batch(data_packages):
+    """Batch classification packages. Carries ``label`` instead of time/event."""
+    valid = [pkg for pkg in data_packages if pkg.get("intra_pathway_graphs")]
+    if not valid:
+        return None
+
+    list_of_graph_lists = [pkg["intra_pathway_graphs"] for pkg in valid]
+    clinical_features_list = [pkg["clinical_features"] for pkg in valid]
+    if not clinical_features_list:
+        return None
+
+    all_pathway_graphs = [graph for sublist in list_of_graph_lists for graph in sublist]
+    pathway_to_patient_map = []
+    for patient_idx, sublist in enumerate(list_of_graph_lists):
+        pathway_to_patient_map.extend([patient_idx] * len(sublist))
+
+    graphs_batch = Batch.from_data_list(all_pathway_graphs)
+    graphs_batch.pathway_to_patient_batch_map = torch.tensor(pathway_to_patient_map, dtype=torch.long)
+    pathway_indices = [graph.pathway_idx.item() for graph in all_pathway_graphs]
+    graphs_batch.pathway_idx = torch.tensor(pathway_indices, dtype=torch.long)
+
+    return {
+        "graphs_batch": graphs_batch,
+        "clinical_features": torch.cat(clinical_features_list, dim=0),
+        "label": torch.stack([_label_tensor(pkg["label"]) for pkg in valid]),
+        "patient_ids": [str(pkg.get("patient_id", "")) for pkg in valid],
+        "donor_ids": [str(pkg.get("donor_id", "")) for pkg in valid],
+    }
+
+
 def hierarchical_collate_fn(data_packages):
     """
     Custom collate function for manually batching packages containing hierarchical graph data.
-    (Correct) Survival data is used for loss function calculation, not as input features.
+    Survival batches carry time and event. Classification batches carry label instead.
     """
     # (Core fix) When batch size is very small, collate_fn may receive an empty list.
     # In this case, we should return an empty dict or None, allowing the training loop to safely skip it.
     if not data_packages:
         return None
+
+    if any(isinstance(pkg, dict) and "label" in pkg for pkg in data_packages):
+        return _collate_classification_batch(data_packages)
 
     # -- (Debug logs, can be removed) --
     # print(f"\n[collate_fn] Received {len(data_packages)} data packages...")

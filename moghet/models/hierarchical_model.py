@@ -92,8 +92,13 @@ class HierarchicalGNNModel(nn.Module):
                  intra_attention_hidden_channels, 
                  inter_attention_hidden_channels,
                  clinical_in_features, clinical_hidden_channels, 
-                 final_hidden_channels, dropout_rate=0.3):
+                 final_hidden_channels, dropout_rate=0.3, task="survival"):
         super().__init__()
+        if task not in ("survival", "classification"):
+            raise ValueError(
+                f"Unknown task {task!r}. Expected 'survival' or 'classification'."
+            )
+        self.task = task
 
         # --- 1. Clinical and Pathway Context Encoder ---
         self.clinical_encoder = nn.Sequential(
@@ -155,12 +160,23 @@ class HierarchicalGNNModel(nn.Module):
         # self.clinical_encoder ... already defined earlier
 
         # --- 7. Final Fusion and Prediction Head ---
-        self.survival_head = nn.Sequential(
-            nn.Linear(pathway_out_channels + clinical_hidden_channels, final_hidden_channels),
-            nn.ReLU(),
-            nn.Dropout(dropout_rate),
-            nn.Linear(final_hidden_channels, 1) # Output single risk score
-        )
+        # Fusion width is pathway vector + encoded clinical vector for both tasks.
+        fusion_in_channels = pathway_out_channels + clinical_hidden_channels
+        if task == "classification":
+            # One logit for BCE-with-logits. Survival head is not built.
+            self.classification_head = nn.Sequential(
+                nn.Linear(fusion_in_channels, final_hidden_channels),
+                nn.ReLU(),
+                nn.Dropout(dropout_rate),
+                nn.Linear(final_hidden_channels, 1),
+            )
+        else:
+            self.survival_head = nn.Sequential(
+                nn.Linear(fusion_in_channels, final_hidden_channels),
+                nn.ReLU(),
+                nn.Dropout(dropout_rate),
+                nn.Linear(final_hidden_channels, 1) # Output single risk score
+            )
 
     def forward(self, data, clinical_features):
         """
@@ -296,7 +312,10 @@ class HierarchicalGNNModel(nn.Module):
             print("Warning: final_vector contains NaN or infinite values")
             final_vector = torch.nan_to_num(final_vector, nan=0.0, posinf=1e6, neginf=-1e6)
         
-        risk_score = self.survival_head(final_vector)
+        if self.task == "classification":
+            risk_score = self.classification_head(final_vector)
+        else:
+            risk_score = self.survival_head(final_vector)
         
         # Final output numerical stability check
         if torch.isnan(risk_score).any() or torch.isinf(risk_score).any():
